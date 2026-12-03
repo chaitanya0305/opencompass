@@ -1,8 +1,11 @@
+import importlib.util
+import multiprocessing
 import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from opencompass.evaluator import math_evaluator
 from opencompass.evaluator.math_evaluator import MATHVerifyEvaluator
 
 
@@ -89,6 +92,50 @@ class TestMathVerifyEvaluator(unittest.TestCase):
             'correct': False,
             'skipped': True,
         })
+
+
+@unittest.skipUnless(
+    importlib.util.find_spec('math_verify')
+    and importlib.util.find_spec('latex2sympy2_extended'),
+    'math_verify is not installed')
+class TestMathVerifyWorker(unittest.TestCase):
+
+    def setUp(self):
+        math_evaluator._shutdown_pool()
+
+    def tearDown(self):
+        math_evaluator._shutdown_pool()
+
+    def test_spawn_startup_is_not_billed_to_sample_timeout(self):
+        # spawn is the default start method on macOS/Windows and forkserver
+        # on Linux with Python >= 3.14. Starting the worker re-imports
+        # opencompass, which takes longer than the per-sample timeout, so
+        # every sample used to come back as timed out and scored 0.
+        ctx = multiprocessing.get_context('spawn')
+        with patch.object(math_evaluator.multiprocessing, 'Pool',
+                          ctx.Pool), patch.object(
+                              math_evaluator.multiprocessing, 'Process',
+                              ctx.Process):
+            results = [
+                math_evaluator._verify_with_timeout(
+                    r'The answer is \boxed{7}.', '7', timeout=2)
+                for _ in range(3)
+            ]
+
+        for result in results:
+            self.assertNotIn('timed_out', result)
+            self.assertEqual(result['answer_correct'], 1.0)
+
+    def test_worker_is_reused_across_samples(self):
+        pids = []
+        for _ in range(2):
+            result = math_evaluator._verify_with_timeout(r'\boxed{7}',
+                                                         '7',
+                                                         timeout=10)
+            self.assertEqual(result['answer_correct'], 1.0)
+            pids.append(math_evaluator._get_pool().apply_async(
+                math_evaluator.os.getpid).get(60))
+        self.assertEqual(pids[0], pids[1])
 
 
 if __name__ == '__main__':

@@ -1,13 +1,15 @@
 # flake8: noqa
 
+import atexit
 import multiprocessing
+import os
 
 from opencompass.openicl.icl_evaluator import BaseEvaluator
 from opencompass.registry import ICL_EVALUATORS
 
 
-def _verify_worker(pred, ref, queue):
-    """Run parse + verify inside a subprocess, put result into *queue*."""
+def _verify_worker(pred, ref):
+    """Run parse + verify inside the worker process and return the result."""
     try:
         from latex2sympy2_extended import NormalizationConfig
         from math_verify import (ExprExtractionConfig, LatexExtractionConfig,
@@ -24,8 +26,7 @@ def _verify_worker(pred, ref, queue):
         )
 
         if len(gold_parsed) == 0:
-            queue.put(('empty', ))
-            return
+            return ('empty', )
 
         answer_parsed = parse(
             pred,
@@ -47,27 +48,78 @@ def _verify_worker(pred, ref, queue):
         )
 
         answer_correct = float(verify(answer_parsed, gold_parsed))
-        queue.put(('ok', answer_correct, str(answer_parsed), str(gold_parsed)))
+        return ('ok', answer_correct, str(answer_parsed), str(gold_parsed))
     except Exception as e:
-        queue.put(('error', str(e)))
+        return ('error', str(e))
+
+
+def _warm_up_worker():
+    """Load math_verify and sympy once so that worker startup is not billed
+    to the first sample's timeout."""
+    _verify_worker('1', '1')
+    return os.getpid()
+
+
+# Seconds allowed for the worker to start. With the ``spawn`` (macOS,
+# Windows) and ``forkserver`` (Linux, Python >= 3.14) start methods the
+# worker re-imports the parent's ``__main__`` and ``opencompass``, which can
+# take far longer than the per-sample timeout.
+_WORKER_STARTUP_TIMEOUT = 600
+_pool = None
+
+
+def _shutdown_pool():
+    global _pool
+    if _pool is not None:
+        _pool.terminate()
+        _pool.join()
+        _pool = None
+
+
+atexit.register(_shutdown_pool)
+
+
+def _get_pool():
+    """Return a single-process pool that is reused across samples.
+
+    The per-sample timeout must only cover parse + verify. Starting a fresh
+    process per sample billed interpreter startup and imports to the sample,
+    so every sample timed out under ``spawn``/``forkserver``.
+    """
+    global _pool
+    if _pool is None:
+        pool = multiprocessing.Pool(processes=1)
+        try:
+            pool.apply_async(_warm_up_worker).get(_WORKER_STARTUP_TIMEOUT)
+        except BaseException:
+            pool.terminate()
+            pool.join()
+            raise
+        _pool = pool
+    return _pool
 
 
 def _verify_with_timeout(pred, ref, timeout=10):
-    """Wrap ``_verify_worker`` with a subprocess-level timeout."""
-    queue = multiprocessing.Queue()
-    p = multiprocessing.Process(target=_verify_worker, args=(pred, ref, queue))
-    p.start()
-    p.join(timeout)
+    """Run ``_verify_worker`` in the worker process with a per-sample
+    timeout.
 
-    if p.is_alive():
-        p.terminate()
-        p.join()
+    A sample that exceeds the timeout kills the worker; the next sample
+    starts a new one.
+    """
+    try:
+        async_result = _get_pool().apply_async(_verify_worker, (pred, ref))
+    except Exception as e:
+        return {'error': True, 'msg': str(e)}
+
+    try:
+        result = async_result.get(timeout)
+    except multiprocessing.TimeoutError:
+        _shutdown_pool()
         return {'timed_out': True}
+    except Exception as e:
+        _shutdown_pool()
+        return {'error': True, 'msg': str(e)}
 
-    if queue.empty():
-        return {'error': True}
-
-    result = queue.get_nowait()
     if result[0] == 'empty':
         return {'skipped': True}
     elif result[0] == 'error':
